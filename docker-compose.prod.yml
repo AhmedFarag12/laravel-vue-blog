@@ -1,0 +1,96 @@
+# ===========================================================================
+# Production stack — works both locally and on AWS from a single file.
+#
+# LOCAL (with throwaway MySQL + Redis containers):
+#   docker compose --env-file .env.production -f docker-compose.prod.yml --profile local build
+#   docker compose --env-file .env.production -f docker-compose.prod.yml --profile local up -d
+#   docker compose --env-file .env.production -f docker-compose.prod.yml --profile local \
+#       run --rm web php artisan migrate --force
+#
+# AWS (managed services — point DB_HOST/REDIS_HOST in .env.production at
+#      Amazon RDS + ElastiCache, and DO NOT pass --profile local):
+#   export ECR_IMAGE=<acct>.dkr.ecr.<region>.amazonaws.com/social-blog:latest
+#   docker compose --env-file .env.production -f docker-compose.prod.yml pull
+#   # ASG instances run only the web service:
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d web
+#   # one separate worker instance runs the workers:
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d queue scheduler
+#
+# TLS/HTTPS terminates at an Application Load Balancer in front of `web` (port 80).
+# ===========================================================================
+
+name: socialblog-prod
+
+# Pull from ECR on AWS (set ECR_IMAGE); fall back to a local build otherwise.
+x-app: &app-base
+  image: ${ECR_IMAGE:-social-blog:prod}
+  build:
+    context: .
+    dockerfile: Dockerfile.prod
+  env_file:
+    - .env.production
+  restart: always
+  # No depends_on: the entrypoint waits for the database itself, so the same
+  # services work whether the DB is a local container or a managed RDS endpoint.
+
+services:
+  web:
+    <<: *app-base
+    # ALB terminates TLS and forwards to this port.
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/up"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  queue:
+    <<: *app-base
+    command: ["php", "artisan", "queue:work", "--tries=3", "--max-time=3600", "--sleep=1"]
+    # Workers have no HTTP endpoint, so disable the image's web health check.
+    healthcheck:
+      disable: true
+
+  scheduler:
+    <<: *app-base
+    # Runs trending:decay every 30 min and any other scheduled tasks.
+    # Run on exactly ONE instance (not on every autoscaled node).
+    command: ["php", "artisan", "schedule:work"]
+    healthcheck:
+      disable: true
+
+  # ----- Only started with `--profile local`. On AWS use RDS + ElastiCache. -----
+  mysql:
+    image: mysql:8.0
+    profiles: ["local"]
+    restart: always
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE}
+      MYSQL_USER: ${DB_USERNAME}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["local"]
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  mysql-data:
+  redis-data:

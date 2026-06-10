@@ -1,0 +1,6 @@
+# Local smoke-test override: expose the web service on 8080 instead of 80.
+# Usage: docker compose -f docker-compose.prod.yml -f docker-compose.prod.test.yml up -d
+services:
+  web:
+    ports:
+      - "8080:80"
